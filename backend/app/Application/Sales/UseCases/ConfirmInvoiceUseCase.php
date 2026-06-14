@@ -10,15 +10,35 @@ use App\Domain\Inventory\Repositories\ProductRepositoryInterface;
 use App\Domain\Accounting\Repositories\JournalEntryRepositoryInterface;
 use App\Domain\Accounting\Entities\JournalEntry;
 use App\Domain\Accounting\Entities\JournalEntryLine;
+use App\Domain\Accounting\Services\AccountMappingService;
+use App\Domain\Accounting\Services\FiscalPeriodService;
+use App\Domain\Inventory\Services\InventoryValuationService;
+use App\Domain\Inventory\Services\StockLotService;
 use App\Jobs\SubmitZatcaInvoiceJob;
 use Illuminate\Support\Facades\DB;
 
+/**
+ * ConfirmInvoiceUseCase
+ *
+ * Handles the full invoice confirmation lifecycle:
+ * 1. Validates invoice status is confirmable
+ * 2. Deducts stock with pessimistic row locking (prevents race conditions)
+ * 3. Updates customer balance (credit invoices)
+ * 4. Updates customer loyalty points
+ * 5. Deposits paid amount into treasury safe
+ * 6. Creates double-entry journal entries using tenant-configured account mappings
+ * 7. Dispatches ZATCA Phase 2 job
+ */
 class ConfirmInvoiceUseCase
 {
     public function __construct(
         private InvoiceRepositoryInterface $invoiceRepository,
         private ProductRepositoryInterface $productRepository,
         private JournalEntryRepositoryInterface $journalEntryRepository,
+        private AccountMappingService $accountMapping,
+        private FiscalPeriodService $fiscalPeriodService,
+        private InventoryValuationService $inventoryValuationService,
+        private StockLotService $stockLotService,
     ) {}
 
     public function execute(string $invoiceId, string $userId): void
@@ -37,9 +57,10 @@ class ConfirmInvoiceUseCase
             $invoice->confirm();
             $this->invoiceRepository->update($invoice);
 
-            // 7. Deduct stock for each item
+            // ── Stock deduction with pessimistic locking ──
+            $totalCogs = 0;
             foreach ($invoice->getItems() as $item) {
-                $currentStock = $this->productRepository->getStockLevel(
+                $currentStock = $this->productRepository->getStockLevelForUpdate(
                     $item->getProductId(),
                     $invoice->getWarehouseId()
                 );
@@ -48,60 +69,75 @@ class ConfirmInvoiceUseCase
                     throw new \DomainException("Insufficient stock for product: {$item->getProductId()}");
                 }
 
-                $this->productRepository->adjustStock(
+                $costUsed = $this->inventoryValuationService->recordMovement(
                     $item->getProductId(),
                     $invoice->getWarehouseId(),
                     -$item->getQuantity(),
-                    $item->getUnitPrice()
+                    $item->getUnitPrice(), // Unit price ignored for outgoing
+                    'sale',
+                    $invoice->getId(),
+                    $userId
                 );
-            }
 
-            // Handle Customer Balance and Treasury Safe
-            $totalAmount = $invoice->getTotal();
-            $paidAmount = $invoice->getType() === 'cash' ? $totalAmount : $invoice->getPaidAmount();
-            
-            if ($invoice->getCustomerId()) {
-                $customer = \App\Infrastructure\Eloquent\Models\CustomerModel::find($invoice->getCustomerId());
-                if ($customer) {
-                    if ($invoice->getType() === 'credit') {
-                        $due = $totalAmount - $paidAmount;
-                        $customer->balance += $due;
-                    }
-                    
-                    // CRM Loyalty Calculation
-                    $earnedPoints = floor($totalAmount / 10);
-                    $customer->loyalty_points += $earnedPoints;
-                    
-                    if ($customer->loyalty_points >= 1000) {
-                        $customer->segment = 'VIP';
-                    } elseif ($customer->loyalty_points >= 500) {
-                        $customer->segment = 'Gold';
-                    } elseif (!$customer->segment) {
-                        $customer->segment = 'Regular';
-                    }
+                $totalCogs += ($item->getQuantity() * $costUsed);
 
-                    $customer->save();
+                if ($item->getStockLotId()) {
+                    $this->stockLotService->deductLot(
+                        $item->getStockLotId(),
+                        $item->getQuantity(),
+                        $invoice->getWarehouseId()
+                    );
                 }
             }
-            
+
+            // ── Customer balance & loyalty ──
+            $totalAmount = $invoice->getTotal();
+            $paidAmount = $invoice->getType() === 'cash' ? $totalAmount : $invoice->getPaidAmount();
+
+            if ($invoice->getCustomerId()) {
+                $customerModel = \App\Infrastructure\Eloquent\Models\CustomerModel::lockForUpdate()
+                    ->find($invoice->getCustomerId());
+
+                if ($customerModel) {
+                    // Credit balance
+                    if ($invoice->getType() === 'credit') {
+                        $due = $totalAmount - $paidAmount;
+                        $customerModel->balance += $due;
+                    }
+
+                    // Loyalty points
+                    $earnedPoints = floor($totalAmount / 10);
+                    $customerModel->loyalty_points += $earnedPoints;
+
+                    if ($customerModel->loyalty_points >= 1000) {
+                        $customerModel->segment = 'VIP';
+                    } elseif ($customerModel->loyalty_points >= 500) {
+                        $customerModel->segment = 'Gold';
+                    } elseif (!$customerModel->segment) {
+                        $customerModel->segment = 'Regular';
+                    }
+
+                    $customerModel->save();
+                }
+            }
+
+            // ── Treasury safe deposit ──
             if ($paidAmount > 0) {
-                // Deposit to safe
-                $safeId = \Illuminate\Support\Facades\DB::connection('tenant')->table('safe_users')
+                $safeId = DB::connection('tenant')->table('safe_users')
                     ->where('user_id', $userId)
                     ->where('is_primary', true)
                     ->value('safe_id');
-                    
+
                 if (!$safeId) {
-                    // Fallback to first cash safe
                     $safeId = \App\Infrastructure\Eloquent\Models\SafeModel::where('type', 'cash')->value('id');
                 }
 
                 if ($safeId) {
-                    $safe = \App\Infrastructure\Eloquent\Models\SafeModel::find($safeId);
+                    $safe = \App\Infrastructure\Eloquent\Models\SafeModel::lockForUpdate()->find($safeId);
                     if ($safe) {
                         $safe->balance += $paidAmount;
                         $safe->save();
-                        
+
                         \App\Infrastructure\Eloquent\Models\SafeTransactionModel::create([
                             'id' => \Illuminate\Support\Str::uuid()->toString(),
                             'safe_id' => $safe->id,
@@ -117,16 +153,19 @@ class ConfirmInvoiceUseCase
                 }
             }
 
-            // 8. Create automatic journal entry
-            $this->createJournalEntry($invoice, $userId);
+            // ── Validate fiscal period before posting ──
+            $this->fiscalPeriodService->validatePostingDate(new \DateTimeImmutable());
 
-            // 9. Dispatch ZATCA Phase 2
+            // ── Journal entry with tenant-configured accounts ──
+            $this->createJournalEntry($invoice, $totalCogs, $userId);
+
+            // ── ZATCA Phase 2 ──
             $tenantId = app('currentTenant')->id ?? 'tenant_context';
             SubmitZatcaInvoiceJob::dispatch($invoice->getId(), $tenantId);
         });
     }
 
-    private function createJournalEntry(Invoice $invoice, string $userId): void
+    private function createJournalEntry(Invoice $invoice, float $totalCogs, string $userId): void
     {
         $entryNumber = $this->journalEntryRepository->getNextEntryNumber();
 
@@ -141,48 +180,75 @@ class ConfirmInvoiceUseCase
             createdBy: $userId,
         );
 
-        $paidAmount = $invoice->getPaidAmount();
+        $paidAmount = $invoice->getType() === 'cash' ? $invoice->getTotal() : $invoice->getPaidAmount();
         $dueAmount = $invoice->getTotal() - $paidAmount;
 
+        // Debit: Cash (for paid amount)
         if ($paidAmount > 0) {
             $journalEntry->addLine(new JournalEntryLine(
                 id: null,
                 journalEntryId: '',
-                accountId: 'CASH_ACCOUNT_ID',
-                debit: $paidAmount,
+                accountId: $this->accountMapping->resolve('cash'),
+                debit: round($paidAmount, 2),
                 credit: 0,
                 description: 'Cash payment for sales',
             ));
         }
 
+        // Debit: Accounts Receivable (for due amount)
         if ($dueAmount > 0) {
             $journalEntry->addLine(new JournalEntryLine(
                 id: null,
                 journalEntryId: '',
-                accountId: 'AR_ACCOUNT_ID',
-                debit: $dueAmount,
+                accountId: $this->accountMapping->resolve('ar'),
+                debit: round($dueAmount, 2),
                 credit: 0,
                 description: 'Credit sales - Accounts Receivable',
             ));
         }
 
+        // Credit: Revenue (net of discount)
+        $netRevenue = round($invoice->getSubtotal() - $invoice->getDiscountAmount(), 2);
         $journalEntry->addLine(new JournalEntryLine(
             id: null,
             journalEntryId: '',
-            accountId: 'REVENUE_ACCOUNT_ID',
+            accountId: $this->accountMapping->resolve('revenue'),
             debit: 0,
-            credit: $invoice->getSubtotal() - $invoice->getDiscountAmount(),
+            credit: $netRevenue,
             description: 'Sales revenue',
         ));
 
+        // Credit: VAT Payable
         if ($invoice->getVatAmount() > 0) {
             $journalEntry->addLine(new JournalEntryLine(
                 id: null,
                 journalEntryId: '',
-                accountId: 'VAT_PAYABLE_ACCOUNT_ID',
+                accountId: $this->accountMapping->resolve('vat_payable'),
                 debit: 0,
-                credit: $invoice->getVatAmount(),
+                credit: round($invoice->getVatAmount(), 2),
                 description: 'VAT payable',
+            ));
+        }
+
+        // Debit: Cost of Goods Sold (COGS)
+        if ($totalCogs > 0) {
+            $journalEntry->addLine(new JournalEntryLine(
+                id: null,
+                journalEntryId: '',
+                accountId: $this->accountMapping->resolve('cogs'),
+                debit: round($totalCogs, 2),
+                credit: 0,
+                description: 'Cost of Goods Sold',
+            ));
+
+            // Credit: Inventory
+            $journalEntry->addLine(new JournalEntryLine(
+                id: null,
+                journalEntryId: '',
+                accountId: $this->accountMapping->resolve('inventory'),
+                debit: 0,
+                credit: round($totalCogs, 2),
+                description: 'Inventory deduction',
             ));
         }
 

@@ -6,18 +6,19 @@ namespace App\Presentation\Controllers\API\Purchases;
 
 use App\Presentation\Controllers\API\BaseController;
 use App\Infrastructure\Eloquent\Models\PurchaseInvoiceModel;
-use App\Infrastructure\Eloquent\Models\PurchaseInvoiceItemModel;
-use App\Infrastructure\Eloquent\Models\ProductModel;
-use App\Infrastructure\Eloquent\Models\StockMovementModel;
-use App\Infrastructure\Eloquent\Models\SupplierModel;
-use App\Infrastructure\Eloquent\Models\WarehouseProductModel;
+use App\Application\Purchases\DTOs\CreatePurchaseDTO;
+use App\Application\Purchases\UseCases\CreatePurchaseUseCase;
+use App\Application\Purchases\UseCases\ConfirmPurchaseUseCase;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
 
 class PurchaseController extends BaseController
 {
+    public function __construct(
+        private readonly CreatePurchaseUseCase $createPurchaseUseCase,
+        private readonly ConfirmPurchaseUseCase $confirmPurchaseUseCase,
+    ) {}
+
     public function index(Request $request): JsonResponse
     {
         $limit = $request->query('limit', '15');
@@ -51,91 +52,13 @@ class PurchaseController extends BaseController
         ]);
 
         try {
-            DB::beginTransaction();
-
-            $invoiceId = Str::uuid()->toString();
-            $subtotalAmount = 0;
-            $taxAmount = 0;
-
-            foreach ($validated['items'] as $item) {
-                $itemSub = $item['quantity'] * $item['unit_price'];
-                $itemTax = $itemSub * ($item['tax_rate'] / 100);
-                $subtotalAmount += $itemSub;
-                $taxAmount += $itemTax;
-            }
-            $totalAmount = $subtotalAmount + $taxAmount;
-
-            $paidAmount = $validated['payment_type'] === 'cash' ? $totalAmount : 0;
-
-            $lastInvoice = PurchaseInvoiceModel::latest('created_at')->first();
-            $nextNum = $lastInvoice ? ((int) str_replace('PO-', '', $lastInvoice->invoice_number)) + 1 : 1;
-            $invoiceNumber = 'PO-' . str_pad((string)$nextNum, 6, '0', STR_PAD_LEFT);
-
-            $purchase = PurchaseInvoiceModel::create([
-                'id' => $invoiceId,
-                'invoice_number' => $invoiceNumber,
-                'supplier_id' => $validated['supplier_id'],
-                'warehouse_id' => $validated['warehouse_id'],
-                'invoice_date' => $validated['issue_date'],
-                'subtotal' => $subtotalAmount,
-                'vat_amount' => $taxAmount,
-                'total' => $totalAmount,
-                'status' => $validated['status'],
-                'notes' => $validated['notes'] ?? null,
-            ]);
-
-            foreach ($validated['items'] as $item) {
-                $itemSub = $item['quantity'] * $item['unit_price'];
-                $itemTax = $itemSub * ($item['tax_rate'] / 100);
-
-                PurchaseInvoiceItemModel::create([
-                    'id' => Str::uuid()->toString(),
-                    'purchase_invoice_id' => $purchase->id,
-                    'product_id' => $item['product_id'],
-                    'quantity' => $item['quantity'],
-                    'unit_price' => $item['unit_price'],
-                    'vat_rate' => $item['tax_rate'],
-                    'total' => $itemSub + $itemTax,
-                ]);
-
-                // Update stock if confirmed
-                if ($validated['status'] === 'confirmed') {
-                    $wp = WarehouseProductModel::firstOrCreate(
-                        ['warehouse_id' => $validated['warehouse_id'], 'product_id' => $item['product_id']],
-                        ['id' => Str::uuid()->toString(), 'quantity' => 0]
-                    );
-                    $wp->quantity += $item['quantity'];
-                    $wp->save();
-
-                    StockMovementModel::create([
-                        'id' => Str::uuid()->toString(),
-                        'product_id' => $item['product_id'],
-                        'warehouse_id' => $validated['warehouse_id'],
-                        'type' => 'in',
-                        'quantity' => $item['quantity'],
-                        'reference_id' => $invoiceId,
-                        'reference_type' => 'purchase_invoice',
-                        'date' => now(),
-                    ]);
-                }
-            }
-
-            // Update Supplier Balance for unpaid
-            if ($validated['status'] === 'confirmed') {
-                $supplier = SupplierModel::find($validated['supplier_id']);
-                $owedAmount = $totalAmount - $paidAmount;
-                if ($owedAmount > 0) {
-                    $supplier->balance += $owedAmount;
-                    $supplier->save();
-                }
-            }
-
-            DB::commit();
-
-            return $this->success($purchase->load('items'), 'Purchase invoice created successfully', 201);
-            
+            $dto = CreatePurchaseDTO::fromRequest($validated);
+            $purchase = $this->createPurchaseUseCase->execute($dto, auth()->id() ?? '');
+            return $this->created($purchase, 'Purchase invoice created successfully');
+        } catch (\DomainException $e) {
+            return $this->error($e->getMessage(), 422);
         } catch (\Exception $e) {
-            DB::rollBack();
+            \Log::error('Purchase creation failed: ' . $e->getMessage());
             return $this->error('Failed to create purchase invoice: ' . $e->getMessage(), 500);
         }
     }
@@ -143,9 +66,8 @@ class PurchaseController extends BaseController
     public function update(Request $request, string $id): JsonResponse
     {
         $purchase = PurchaseInvoiceModel::find($id);
-
         if (!$purchase) { return $this->error('Purchase invoice not found', 404); }
-        if (!in_array($purchase->status, ['draft'])) {
+        if ($purchase->status !== 'draft') {
             return $this->error('Cannot modify a confirmed invoice. Please use adjustments or returns.', 422);
         }
 
@@ -164,80 +86,56 @@ class PurchaseController extends BaseController
         ]);
 
         try {
-            DB::beginTransaction();
-            PurchaseInvoiceItemModel::where('purchase_invoice_id', $purchase->id)->delete();
+            // Delete old items and recreate (draft only)
+            $purchase->items()->delete();
 
+            $dto = CreatePurchaseDTO::fromRequest(array_merge($validated, ['supplier_id' => $validated['supplier_id']]));
+            
             $subtotalAmount = 0;
             $taxAmount = 0;
-            foreach ($validated['items'] as $item) {
-                $itemSub = $item['quantity'] * $item['unit_price'];
-                $itemTax = $itemSub * ($item['tax_rate'] / 100);
+            foreach ($dto->items as $item) {
+                $itemSub = round($item['quantity'] * $item['unit_price'], 2);
+                $itemTax = round($itemSub * ($item['tax_rate'] / 100), 2);
                 $subtotalAmount += $itemSub;
                 $taxAmount += $itemTax;
             }
-            $totalAmount = $subtotalAmount + $taxAmount;
-            $paidAmount = $validated['payment_type'] === 'cash' ? $totalAmount : 0;
 
             $purchase->update([
-                'supplier_id' => $validated['supplier_id'],
-                'warehouse_id' => $validated['warehouse_id'],
-                'invoice_date' => $validated['issue_date'],
-                'subtotal' => $subtotalAmount,
-                'vat_amount' => $taxAmount,
-                'total' => $totalAmount,
-                'status' => $validated['status'],
-                'notes' => $validated['notes'] ?? null,
+                'supplier_id' => $dto->supplierId,
+                'warehouse_id' => $dto->warehouseId,
+                'invoice_date' => $dto->issueDate,
+                'subtotal' => round($subtotalAmount, 2),
+                'vat_amount' => round($taxAmount, 2),
+                'total' => round($subtotalAmount + $taxAmount, 2),
+                'status' => $dto->status === 'confirmed' ? 'draft' : $dto->status,
+                'notes' => $dto->notes,
             ]);
 
-            foreach ($validated['items'] as $item) {
-                $itemSub = $item['quantity'] * $item['unit_price'];
-                $itemTax = $itemSub * ($item['tax_rate'] / 100);
+            foreach ($dto->items as $item) {
+                $itemSub = round($item['quantity'] * $item['unit_price'], 2);
+                $itemTax = round($itemSub * ($item['tax_rate'] / 100), 2);
 
-                PurchaseInvoiceItemModel::create([
-                    'id' => Str::uuid()->toString(),
-                    'purchase_invoice_id' => $purchase->id,
+                $purchase->items()->create([
+                    'id' => \Illuminate\Support\Str::uuid()->toString(),
                     'product_id' => $item['product_id'],
                     'quantity' => $item['quantity'],
                     'unit_price' => $item['unit_price'],
                     'vat_rate' => $item['tax_rate'],
-                    'total' => $itemSub + $itemTax,
+                    'total' => round($itemSub + $itemTax, 2),
                 ]);
-
-                if ($validated['status'] === 'confirmed') {
-                    $wp = WarehouseProductModel::firstOrCreate(
-                        ['warehouse_id' => $validated['warehouse_id'], 'product_id' => $item['product_id']],
-                        ['id' => Str::uuid()->toString(), 'quantity' => 0]
-                    );
-                    $wp->quantity += $item['quantity'];
-                    $wp->save();
-
-                    StockMovementModel::create([
-                        'id' => Str::uuid()->toString(),
-                        'product_id' => $item['product_id'],
-                        'warehouse_id' => $validated['warehouse_id'],
-                        'type' => 'in',
-                        'quantity' => $item['quantity'],
-                        'reference_id' => $purchase->id,
-                        'reference_type' => 'purchase_invoice',
-                        'date' => now(),
-                    ]);
-                }
             }
 
-            if ($validated['status'] === 'confirmed') {
-                $supplier = SupplierModel::find($validated['supplier_id']);
-                $owedAmount = $totalAmount - $paidAmount;
-                if ($owedAmount > 0) {
-                    $supplier->balance += $owedAmount;
-                    $supplier->save();
-                }
+            // If updating to confirmed, run confirmation
+            if ($dto->status === 'confirmed') {
+                $this->confirmPurchaseUseCase->execute($purchase->id, $dto->paymentType, auth()->id() ?? '');
+                $purchase->refresh();
             }
 
-            DB::commit();
-            return $this->success($purchase->load('items'), 'Purchase invoice updated successfully', 200);
-            
+            return $this->success($purchase->load('items'), 'Purchase invoice updated successfully');
+        } catch (\DomainException $e) {
+            return $this->error($e->getMessage(), 422);
         } catch (\Exception $e) {
-            DB::rollBack();
+            \Log::error('Purchase update failed: ' . $e->getMessage());
             return $this->error('Failed to update purchase invoice: ' . $e->getMessage(), 500);
         }
     }
@@ -251,49 +149,26 @@ class PurchaseController extends BaseController
     
     public function updateStatus(Request $request, string $id): JsonResponse
     {
-        $purchase = PurchaseInvoiceModel::with('items')->find($id);
+        $purchase = PurchaseInvoiceModel::find($id);
         if (!$purchase) { return $this->error('Purchase invoice not found', 404); }
         
         $validated = $request->validate([
             'status' => 'required|string|in:draft,confirmed,cancelled',
+            'payment_type' => 'nullable|string|in:cash,credit',
         ]);
-        
+
+        if ($purchase->status === 'confirmed' && $validated['status'] !== 'confirmed') {
+            return $this->error('A confirmed purchase cannot be reverted. Use Purchase Returns instead.', 403);
+        }
+
         if ($purchase->status !== 'confirmed' && $validated['status'] === 'confirmed') {
-            DB::beginTransaction();
             try {
-                foreach ($purchase->items as $item) {
-                    $wp = WarehouseProductModel::firstOrCreate(
-                        ['warehouse_id' => $purchase->warehouse_id, 'product_id' => $item->product_id],
-                        ['id' => Str::uuid()->toString(), 'quantity' => 0]
-                    );
-
-                    $wp->quantity += $item->quantity;
-                    $wp->save();
-
-                    StockMovementModel::create([
-                        'id' => Str::uuid()->toString(),
-                        'product_id' => $item->product_id,
-                        'warehouse_id' => $purchase->warehouse_id,
-                        'type' => 'in',
-                        'quantity' => $item->quantity,
-                        'reference_id' => $purchase->id,
-                        'reference_type' => 'purchase_invoice',
-                        'date' => now(),
-                    ]);
-                }
-                
-                $supplier = SupplierModel::find($purchase->supplier_id);
-                $owedAmount = $purchase->total - $purchase->paid_amount; // assuming paid_amount exists or 0
-                if ($owedAmount > 0) {
-                    $supplier->balance += $owedAmount;
-                    $supplier->save();
-                }
-                
-                $purchase->update(['status' => $validated['status']]);
-                DB::commit();
+                $paymentType = $validated['payment_type'] ?? 'cash';
+                $this->confirmPurchaseUseCase->execute($purchase->id, $paymentType, auth()->id() ?? '');
+                $purchase->refresh();
             } catch (\Exception $e) {
-                DB::rollBack();
-                return $this->error('Failed to update status', 500);
+                \Log::error('Purchase confirmation failed: ' . $e->getMessage());
+                return $this->error('Failed to confirm purchase: ' . $e->getMessage(), 500);
             }
         } else {
             $purchase->update(['status' => $validated['status']]);

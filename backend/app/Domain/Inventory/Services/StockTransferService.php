@@ -52,9 +52,10 @@ class StockTransferService
             }
 
             foreach ($transfer->items as $item) {
-                // Deduct from source warehouse
+                // Deduct from source warehouse (with pessimistic lock)
                 $sourceStock = WarehouseProductModel::where('warehouse_id', $transfer->from_warehouse_id)
                     ->where('product_id', $item->product_id)
+                    ->lockForUpdate()
                     ->first();
 
                 if (!$sourceStock || $sourceStock->quantity < $item->quantity) {

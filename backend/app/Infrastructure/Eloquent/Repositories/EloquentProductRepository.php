@@ -106,6 +106,15 @@ final class EloquentProductRepository implements ProductRepositoryInterface
         return $wp ? (float) $wp->quantity : 0;
     }
 
+    public function getStockLevelForUpdate(string $productId, string $warehouseId): float
+    {
+        $wp = WarehouseProductModel::where('product_id', $productId)
+            ->where('warehouse_id', $warehouseId)
+            ->lockForUpdate()
+            ->first();
+        return $wp ? (float) $wp->quantity : 0;
+    }
+
     public function adjustStock(string $productId, string $warehouseId, float $quantity, float $averageCost): void
     {
         $wp = WarehouseProductModel::firstOrCreate(

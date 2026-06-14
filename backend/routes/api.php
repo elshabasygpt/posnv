@@ -172,7 +172,9 @@ Route::middleware(['tenant', 'subscription.active', 'auth:sanctum', 'throttle:12
         Route::get('/movements/summary', [\App\Presentation\Controllers\API\Inventory\StockMovementController::class, 'summary']);
         Route::get('/movements', [\App\Presentation\Controllers\API\Inventory\StockMovementController::class, 'index']);
         Route::post('/movements', [\App\Presentation\Controllers\API\Inventory\StockMovementController::class, 'store']);
-        Route::get('/movements/{id}', [\App\Presentation\Controllers\API\Inventory\StockMovementController::class, 'show']);
+        
+        // Inventory Valuation
+        Route::get('/valuation', [\App\Presentation\Controllers\API\Inventory\InventoryValuationController::class, 'report']);
 
         // Adjustments
         Route::get('/adjustments', [\App\Presentation\Controllers\API\Inventory\AdjustmentController::class, 'index']);
@@ -226,6 +228,10 @@ Route::middleware(['tenant', 'subscription.active', 'auth:sanctum', 'throttle:12
         Route::post('/returns', [\App\Presentation\Controllers\API\Purchases\PurchaseReturnController::class, 'store']);
         Route::get('/returns/{id}', [\App\Presentation\Controllers\API\Purchases\PurchaseReturnController::class, 'show']);
         Route::put('/returns/{id}/status', [\App\Presentation\Controllers\API\Purchases\PurchaseReturnController::class, 'updateStatus']);
+
+        // Supplier Payment Allocations
+        Route::get('/payments/{paymentId}/allocations', [\App\Presentation\Controllers\API\Purchases\SupplierPaymentAllocationController::class, 'index']);
+        Route::post('/payments/{paymentId}/allocations', [\App\Presentation\Controllers\API\Purchases\SupplierPaymentAllocationController::class, 'store']);
     });
 
     // ZATCA Integration onboarding
@@ -256,6 +262,29 @@ Route::middleware(['tenant', 'subscription.active', 'auth:sanctum', 'throttle:12
         // Fixed Assets
         Route::apiResource('fixed-assets', \App\Presentation\Controllers\API\Accounting\FixedAssetController::class);
         Route::post('fixed-assets/{id}/depreciate', [\App\Presentation\Controllers\API\Accounting\FixedAssetController::class, 'calculateDepreciation']);
+        
+        // Account Mappings
+        Route::get('/account-mappings', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'getAccountMappings']);
+        Route::put('/account-mappings', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'updateAccountMappings']);
+
+        // Fiscal Periods
+        Route::get('/fiscal-periods', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'listFiscalPeriods']);
+        Route::post('/fiscal-periods', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'createFiscalPeriod']);
+        Route::post('/fiscal-periods/{id}/close', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'closeFiscalPeriod']);
+        Route::post('/fiscal-periods/{id}/reopen', [\App\Presentation\Controllers\API\Accounting\AccountingSettingsController::class, 'reopenFiscalPeriod']);
+
+        // Bank Accounts & Reconciliations
+        Route::apiResource('bank-accounts', \App\Presentation\Controllers\API\Accounting\BankAccountController::class);
+        Route::post('bank-accounts/{id}/import-transactions', [\App\Presentation\Controllers\API\Accounting\BankAccountController::class, 'importTransactions']);
+        Route::post('bank-accounts/{id}/reconciliations', [\App\Presentation\Controllers\API\Accounting\BankAccountController::class, 'startReconciliation']);
+        Route::get('bank-accounts/{id}/reconciliations', [\App\Presentation\Controllers\API\Accounting\BankAccountController::class, 'getReconciliations']);
+        Route::post('reconciliations/{id}/match', [\App\Presentation\Controllers\API\Accounting\BankAccountController::class, 'matchTransaction']);
+        Route::post('reconciliations/{id}/complete', [\App\Presentation\Controllers\API\Accounting\BankAccountController::class, 'completeReconciliation']);
+
+        // Credit Notes
+        Route::get('credit-notes', [\App\Presentation\Controllers\API\Accounting\CreditNoteController::class, 'index']);
+        Route::post('credit-notes', [\App\Presentation\Controllers\API\Accounting\CreditNoteController::class, 'store']);
+        Route::post('credit-notes/{id}/apply', [\App\Presentation\Controllers\API\Accounting\CreditNoteController::class, 'apply']);
     });
 
     // Settings

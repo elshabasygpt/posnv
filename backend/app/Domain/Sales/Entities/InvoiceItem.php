@@ -20,6 +20,7 @@ final class InvoiceItem extends Entity
         private ?float $baseUnitPrice = null,
         private ?float $adjustedUnitPrice = null,
         private ?float $adjustmentAmount = null,
+        private ?string $stockLotId = null,
     ) {
         parent::__construct($id);
     }
@@ -34,6 +35,7 @@ final class InvoiceItem extends Entity
     public function getBaseUnitPrice(): ?float { return $this->baseUnitPrice; }
     public function getAdjustedUnitPrice(): ?float { return $this->adjustedUnitPrice; }
     public function getAdjustmentAmount(): ?float { return $this->adjustmentAmount; }
+    public function getStockLotId(): ?string { return $this->stockLotId; }
 
     public function getSubtotal(): float
     {
@@ -74,6 +76,7 @@ final class InvoiceItem extends Entity
             'base_unit_price' => $this->baseUnitPrice,
             'adjusted_unit_price' => $this->adjustedUnitPrice,
             'adjustment_amount' => $this->adjustmentAmount,
+            'stock_lot_id' => $this->stockLotId,
         ];
     }
 }

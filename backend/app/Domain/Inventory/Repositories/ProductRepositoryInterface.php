@@ -26,6 +26,12 @@ interface ProductRepositoryInterface
 
     public function getStockLevel(string $productId, string $warehouseId): float;
 
+    /**
+     * Get stock level with a pessimistic lock (SELECT ... FOR UPDATE).
+     * Must be called within a DB transaction.
+     */
+    public function getStockLevelForUpdate(string $productId, string $warehouseId): float;
+
     public function adjustStock(string $productId, string $warehouseId, float $quantity, float $averageCost): void;
 
     public function search(string $query, int $limit = 20): array;
